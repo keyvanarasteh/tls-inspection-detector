@@ -238,6 +238,12 @@ silent interception on your own device:
 - This is a **defensive / awareness** tool for checking networks and devices you
   are authorised to use.
 
+## Guides
+
+- [pfSense'i Windows'ta VirtualBox'a kurma (TR)](docs/pfsense-virtualbox-windows.md)
+  — kendi lab ağında bir güvenlik duvarı/router kurup, bu repodaki tespit
+  betikleriyle arkasındaki HTTPS trafiğini gözlemleme.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
