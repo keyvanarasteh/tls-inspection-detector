@@ -9,8 +9,10 @@
 # reads your local certificate stores. It changes nothing.
 #
 # Usage:
-#   ./detect.sh                 # run all checks
+#   ./detect.sh                 # run all checks (human-readable)
+#   ./detect.sh --json          # machine-readable JSON output
 #   ./detect.sh host1 host2 ... # check specific hosts instead of defaults
+#   ./detect.sh --json host1    # combine
 #
 # Exit code: 0 = no interception detected, 1 = interception/custom root found.
 
@@ -18,87 +20,112 @@ set -u
 
 # ---- config -----------------------------------------------------------------
 DEFAULT_HOSTS=(www.google.com github.com www.youtube.com www.cloudflare.com wikipedia.org)
-# Issuer-name fragments that indicate a legit *public* CA (not interception).
 PUBLIC_CA_REGEX='DigiCert|Google Trust|Sectigo|Let.?s Encrypt|GlobalSign|GeoTrust|Amazon|Microsoft|Entrust|ISRG|Cloudflare|USERTrust|Comodo|Baltimore|Actalis|Buypass|SSL\.com|Certum|QuoVadis|Starfield|GoDaddy'
-# Fragments that strongly suggest an interception / corporate / MITM root.
 SUSPECT_REGEX='sophos|fortinet|fortigate|palo ?alto|zscaler|forcepoint|bluecoat|blue coat|checkpoint|check point|cisco umbrella|netskope|mcafee|web ?gateway|proxy|firewall|portswigger|burp|mitmproxy|charles|fiddler|interception|ssl ?inspect|deep ?packet'
 
+# ---- args -------------------------------------------------------------------
+JSON=0; HOSTS=()
+for a in "$@"; do
+  case "$a" in
+    --json) JSON=1 ;;
+    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+    *) HOSTS+=("$a") ;;
+  esac
+done
+[ ${#HOSTS[@]} -eq 0 ] && HOSTS=("${DEFAULT_HOSTS[@]}")
+
 RED=$'\033[31m'; GRN=$'\033[32m'; YEL=$'\033[33m'; BLU=$'\033[34m'; BLD=$'\033[1m'; RST=$'\033[0m'
-[ -t 1 ] || { RED=; GRN=; YEL=; BLU=; BLD=; RST=; }
+{ [ -t 1 ] && [ "$JSON" -eq 0 ]; } || { RED=; GRN=; YEL=; BLU=; BLD=; RST=; }
 
 FOUND_INTERCEPT=0
+# JSON accumulators
+J_HOSTS=(); J_SYS=(); J_NSS=()
+
+jstr(){ local s=${1//\\/\\\\}; s=${s//\"/\\\"}; s=${s//$'\t'/ }; s=${s//$'\n'/ }; printf '%s' "$s"; }
 
 hr(){ printf '%s\n' "------------------------------------------------------------"; }
-head(){ printf '\n%s%s%s\n' "$BLD$BLU" "$1" "$RST"; hr; }
+sec(){ [ "$JSON" -eq 0 ] && { printf '\n%s%s%s\n' "$BLD$BLU" "$1" "$RST"; hr; }; }
+say(){ [ "$JSON" -eq 0 ] && printf '%s\n' "$1"; }
 
 # ---- 1. live connection check -----------------------------------------------
 check_hosts(){
-  head "1) Canli baglanti kontrolu (sertifika verenine bakiliyor)"
+  sec "1) Canli baglanti kontrolu (sertifika verenine bakiliyor)"
   if ! command -v openssl >/dev/null 2>&1; then
-    printf '%s\n' "${YEL}openssl bulunamadi, canli kontrol atlandi.${RST}"
+    say "${YEL}openssl bulunamadi, canli kontrol atlandi.${RST}"
     return
   fi
-  local hosts=("$@"); [ ${#hosts[@]} -eq 0 ] && hosts=("${DEFAULT_HOSTS[@]}")
-  for h in "${hosts[@]}"; do
-    local issuer
+  for h in "${HOSTS[@]}"; do
+    local issuer status
     issuer=$(echo | openssl s_client -connect "$h:443" -servername "$h" 2>/dev/null \
              | openssl x509 -noout -issuer 2>/dev/null | sed 's/^issuer=//')
     if [ -z "$issuer" ]; then
-      printf '  %-22s %s\n' "$h" "${YEL}baglanti yok / zaman asimi${RST}"
-      continue
-    fi
-    if echo "$issuer" | grep -qiE "$SUSPECT_REGEX"; then
-      printf '  %-22s %sINSPECTION%s  %s\n' "$h" "$RED" "$RST" "$issuer"
-      FOUND_INTERCEPT=1
+      status="unreachable"
+      [ "$JSON" -eq 0 ] && printf '  %-22s %s\n' "$h" "${YEL}baglanti yok / zaman asimi${RST}"
+    elif echo "$issuer" | grep -qiE "$SUSPECT_REGEX"; then
+      status="inspection"; FOUND_INTERCEPT=1
+      [ "$JSON" -eq 0 ] && printf '  %-22s %sINSPECTION%s  %s\n' "$h" "$RED" "$RST" "$issuer"
     elif echo "$issuer" | grep -qiE "$PUBLIC_CA_REGEX"; then
-      printf '  %-22s %sOK%s          %s\n' "$h" "$GRN" "$RST" "$issuer"
+      status="ok"
+      [ "$JSON" -eq 0 ] && printf '  %-22s %sOK%s          %s\n' "$h" "$GRN" "$RST" "$issuer"
     else
-      printf '  %-22s %s??%s          %s\n' "$h" "$YEL" "$RST" "$issuer"
+      status="unknown"
+      [ "$JSON" -eq 0 ] && printf '  %-22s %s??%s          %s\n' "$h" "$YEL" "$RST" "$issuer"
     fi
+    J_HOSTS+=("{\"host\":\"$(jstr "$h")\",\"status\":\"$status\",\"issuer\":\"$(jstr "$issuer")\"}")
   done
-  printf '\n  OK = gercek genel CA (uctan uca sifreli)\n'
-  printf '  INSPECTION = firewall/proxy araya girmis\n'
-  printf '  ?? = taninmayan veren, elle incele\n'
+  say ""
+  say "  OK = gercek genel CA (uctan uca sifreli)"
+  say "  INSPECTION = firewall/proxy araya girmis"
+  say "  ?? = taninmayan veren, elle incele"
 }
 
 # ---- 2. system trust store --------------------------------------------------
 check_system_store(){
-  head "2) Sistem guven deposunda ozel/kurumsal kok"
-  local os; os=$(uname -s)
+  sec "2) Sistem guven deposunda ozel/kurumsal kok"
+  local os; os=$(uname -s) hit=0
   if [ "$os" = "Darwin" ]; then
-    # macOS keychains
-    for kc in \
-      /Library/Keychains/System.keychain \
-      /System/Library/Keychains/SystemRootCertificates.keychain \
-      "$HOME/Library/Keychains/login.keychain-db"; do
+    for kc in /Library/Keychains/System.keychain \
+              /System/Library/Keychains/SystemRootCertificates.keychain \
+              "$HOME/Library/Keychains/login.keychain-db"; do
       [ -e "$kc" ] || continue
-      security find-certificate -a -p "$kc" 2>/dev/null \
-      | awk '/BEGIN CERT/{p="/tmp/_c.pem";print>p;next}/END CERT/{print>>p;close(p);c="openssl x509 -noout -subject -in /tmp/_c.pem 2>/dev/null";c|getline s;close(c);print s;next}{print>>p}' \
-      | grep -iE "$SUSPECT_REGEX" && FOUND_INTERCEPT=1
+      while IFS= read -r line; do
+        [ -z "$line" ] && continue
+        hit=1; FOUND_INTERCEPT=1
+        [ "$JSON" -eq 0 ] && printf '  %s%s%s\n' "$RED" "$line" "$RST"
+        J_SYS+=("\"$(jstr "$line")\"")
+      done < <(security find-certificate -a -p "$kc" 2>/dev/null \
+        | awk '/BEGIN CERT/{p="/tmp/_c.pem";print>p;next}/END CERT/{print>>p;close(p);c="openssl x509 -noout -subject -in /tmp/_c.pem 2>/dev/null";c|getline s;close(c);print s;next}{print>>p}' \
+        | grep -iE "$SUSPECT_REGEX")
     done
     rm -f /tmp/_c.pem
-    printf '%s\n' "${GRN}(yukarida satir yoksa sistem keychain temiz)${RST}"
   else
-    # Linux bundles
-    local bundles=(/etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/ca-bundle.pem)
-    local hit=0
-    for b in "${bundles[@]}"; do
+    for b in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/ca-bundle.pem; do
       [ -f "$b" ] || continue
-      awk '/BEGIN CERT/{p="/tmp/_c.pem";print>p;next}/END CERT/{print>>p;close(p);c="openssl x509 -noout -subject -in /tmp/_c.pem 2>/dev/null";c|getline s;close(c);print s;next}{print>>p}' "$b" 2>/dev/null \
-      | grep -iE "$SUSPECT_REGEX" && { hit=1; FOUND_INTERCEPT=1; }
+      while IFS= read -r line; do
+        [ -z "$line" ] && continue
+        hit=1; FOUND_INTERCEPT=1
+        [ "$JSON" -eq 0 ] && printf '  %s%s%s\n' "$RED" "$line" "$RST"
+        J_SYS+=("\"$(jstr "$line")\"")
+      done < <(awk '/BEGIN CERT/{p="/tmp/_c.pem";print>p;next}/END CERT/{print>>p;close(p);c="openssl x509 -noout -subject -in /tmp/_c.pem 2>/dev/null";c|getline s;close(c);print s;next}{print>>p}' "$b" 2>/dev/null \
+        | grep -iE "$SUSPECT_REGEX")
     done
-    # user-added certs
     for d in /usr/local/share/ca-certificates /etc/pki/ca-trust/source/anchors; do
-      [ -d "$d" ] && grep -rliE "$SUSPECT_REGEX" "$d" 2>/dev/null && { hit=1; FOUND_INTERCEPT=1; }
+      [ -d "$d" ] || continue
+      while IFS= read -r f; do
+        [ -z "$f" ] && continue
+        hit=1; FOUND_INTERCEPT=1
+        [ "$JSON" -eq 0 ] && printf '  %s%s%s\n' "$RED" "$f" "$RST"
+        J_SYS+=("\"$(jstr "$f")\"")
+      done < <(grep -rliE "$SUSPECT_REGEX" "$d" 2>/dev/null)
     done
     rm -f /tmp/_c.pem
-    [ "$hit" -eq 0 ] && printf '%s\n' "${GRN}(sistem CA deposunda kurumsal/MITM kok yok)${RST}"
   fi
+  [ "$hit" -eq 0 ] && say "${GRN}(sistem CA deposunda kurumsal/MITM kok yok)${RST}"
 }
 
 # ---- 3. Firefox / NSS profiles ----------------------------------------------
 check_nss(){
-  head "3) Firefox / NSS profilleri (tarayici kendi deposunu kullanir)"
+  sec "3) Firefox / NSS profilleri (tarayici kendi deposunu kullanir)"
   local dirs=()
   case "$(uname -s)" in
     Darwin) dirs+=("$HOME/Library/Application Support/Firefox/Profiles"/*) ;;
@@ -116,29 +143,44 @@ check_nss(){
       names=$(strings "$p/cert9.db" 2>/dev/null | grep -iE "$SUSPECT_REGEX" | sort -u)
     fi
     if [ -n "$names" ]; then
-      printf '  %sprofil:%s %s\n' "$BLD" "$RST" "$p"
-      printf '    %s%s%s\n' "$RED" "$names" "$RST"
       hit=1; FOUND_INTERCEPT=1
+      [ "$JSON" -eq 0 ] && { printf '  %sprofil:%s %s\n' "$BLD" "$RST" "$p"; printf '    %s%s%s\n' "$RED" "$names" "$RST"; }
+      local jn=""; while IFS= read -r l; do [ -z "$l" ] && continue; jn+="\"$(jstr "$l")\","; done <<< "$names"
+      jn=${jn%,}
+      J_NSS+=("{\"profile\":\"$(jstr "$p")\",\"matches\":[$jn]}")
     fi
   done
-  [ "$any" -eq 0 ] && { printf '%s\n' "${YEL}(Firefox/NSS profili bulunamadi)${RST}"; return; }
-  [ "$hit" -eq 0 ] && printf '%s\n' "${GRN}(tarayici depolarinda kurumsal/MITM kok yok)${RST}"
-  command -v certutil >/dev/null 2>&1 || printf '%s\n' "${YEL}not: 'certutil' (libnss3-tools) yok; strings ile yaklasik tarama yapildi.${RST}"
+  [ "$any" -eq 0 ] && { say "${YEL}(Firefox/NSS profili bulunamadi)${RST}"; return; }
+  [ "$hit" -eq 0 ] && say "${GRN}(tarayici depolarinda kurumsal/MITM kok yok)${RST}"
+  { [ "$JSON" -eq 0 ] && ! command -v certutil >/dev/null 2>&1; } && \
+    say "${YEL}not: 'certutil' (libnss3-tools) yok; strings ile yaklasik tarama yapildi.${RST}"
 }
 
 # ---- run --------------------------------------------------------------------
-printf '%s\n' "${BLD}TLS Inspection Detector${RST}  ($(uname -s) $(uname -m))  $(date '+%Y-%m-%d %H:%M')"
-check_hosts "$@"
+[ "$JSON" -eq 0 ] && printf '%s\n' "${BLD}TLS Inspection Detector${RST}  ($(uname -s) $(uname -m))  $(date '+%Y-%m-%d %H:%M')"
+check_hosts
 check_system_store
 check_nss
 
-head "SONUC"
-if [ "$FOUND_INTERCEPT" -eq 1 ]; then
-  printf '%sTLS inspection ve/veya ozel kok TESPIT EDILDI.%s\n' "$RED$BLD" "$RST"
-  printf 'HTTPS trafiginin icerigi ag tarafindan okunabilir.\n'
-  exit 1
+if [ "$JSON" -eq 1 ]; then
+  join(){ local IFS=,; echo "$*"; }
+  printf '{'
+  printf '"tool":"tls-inspection-detector","os":"%s","arch":"%s","time":"%s",' \
+    "$(uname -s)" "$(uname -m)" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+  printf '"hosts":[%s],' "$(join "${J_HOSTS[@]:-}")"
+  printf '"system_store_matches":[%s],' "$(join "${J_SYS[@]:-}")"
+  printf '"browser_store_matches":[%s],' "$(join "${J_NSS[@]:-}")"
+  printf '"intercepted":%s}' "$( [ "$FOUND_INTERCEPT" -eq 1 ] && echo true || echo false )"
+  printf '\n'
 else
-  printf '%sInterception belirtisi yok — HTTPS uctan uca sifreli gorunuyor.%s\n' "$GRN$BLD" "$RST"
-  printf 'Not: ag politikasi her an degisebilir; ara ara tekrar calistir.\n'
-  exit 0
+  sec "SONUC"
+  if [ "$FOUND_INTERCEPT" -eq 1 ]; then
+    printf '%sTLS inspection ve/veya ozel kok TESPIT EDILDI.%s\n' "$RED$BLD" "$RST"
+    printf 'HTTPS trafiginin icerigi ag tarafindan okunabilir.\n'
+  else
+    printf '%sInterception belirtisi yok — HTTPS uctan uca sifreli gorunuyor.%s\n' "$GRN$BLD" "$RST"
+    printf 'Not: ag politikasi her an degisebilir; ara ara tekrar calistir.\n'
+  fi
 fi
+
+exit "$FOUND_INTERCEPT"

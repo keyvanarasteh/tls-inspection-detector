@@ -61,6 +61,17 @@ later.
 
 ---
 
+## Quick install (Linux / macOS)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/keyvanarasteh/tls-inspection-detector/main/install.sh | bash
+tls-inspect            # run it
+tls-inspect --json     # JSON output
+```
+
+> Piping to a shell runs code from the internet. Review it first if you like:
+> `curl -fsSL https://raw.githubusercontent.com/keyvanarasteh/tls-inspection-detector/main/install.sh | less`
+
 ## Usage
 
 ### Linux / macOS
@@ -69,6 +80,7 @@ later.
 chmod +x scripts/detect.sh
 ./scripts/detect.sh                      # default host set
 ./scripts/detect.sh github.com corp.local  # specific hosts
+./scripts/detect.sh --json               # machine-readable JSON
 ```
 
 Optional but recommended for accurate browser scanning:
@@ -88,9 +100,34 @@ brew install openssl nss
 powershell -ExecutionPolicy Bypass -File .\scripts\detect.ps1
 # or specific hosts
 .\scripts\detect.ps1 -Hosts github.com,corp.local
+# JSON output
+.\scripts\detect.ps1 -Json
 ```
 
 Uses only built-in .NET and `Cert:\` providers — no extra tools needed.
+
+### JSON output
+
+Both scripts accept `--json` (bash) / `-Json` (PowerShell) and print a single
+object, handy for logging or piping into `jq`:
+
+```jsonc
+{
+  "tool": "tls-inspection-detector",
+  "os": "Linux", "arch": "x86_64", "time": "2026-11-27T12:07:05Z",
+  "hosts": [
+    { "host": "github.com", "status": "ok",         "issuer": "... Sectigo ..." },
+    { "host": "corp.srv",   "status": "inspection",  "issuer": "... Sophos ..." }
+  ],
+  "system_store_matches": [],
+  "browser_store_matches": [
+    { "profile": "/home/you/.mozilla/firefox/xxxx", "matches": ["..."] }
+  ],
+  "intercepted": true
+}
+```
+
+`status` is one of `ok` | `inspection` | `unknown` | `unreachable`.
 
 ### Exit codes
 
@@ -114,6 +151,38 @@ Uses only built-in .NET and `Cert:\` providers — no extra tools needed.
   private corporate PKI that is legitimate, or an interception root).
 
 ---
+
+## On a phone (Android / iOS)
+
+There is no script, but you can check manually:
+
+**Is interception active right now?** Open any HTTPS site in the browser and
+tap the **padlock → certificate**. If "Issued by / Issuer" is your
+organisation or a firewall vendor instead of a public CA (DigiCert, Google,
+Let's Encrypt…), that connection is being inspected.
+
+**Is an interception root installed?**
+
+- **Android**: Settings → Security & privacy → More security settings →
+  **Encryption & credentials → Trusted credentials → USER** tab. Anything your
+  org/IT asked you to install appears here. (Since Android 7, apps ignore
+  user-added roots unless they opt in, so a user root mainly affects the
+  browser.) Also check Settings → search **"VPN"** and **"Private DNS"** — a
+  configured VPN/proxy profile can route and inspect traffic.
+- **iOS / iPadOS**: Settings → General → **VPN & Device Management** — look for
+  a **Configuration Profile** (MDM) from your organisation; it can install a
+  trusted root and a proxy. Installed roots: Settings → General → About →
+  **Certificate Trust Settings**. A managed device ("This device is supervised
+  by …") can be inspected by policy.
+
+**Quick cross-check from a computer on the same Wi-Fi:** run `detect.sh` /
+`detect.ps1` while connected to the same network — if it reports inspection
+there, the phone on that network is almost certainly subject to the same policy
+(the phone just may not warn you, if the root is installed).
+
+> On a personal phone you can remove an unwanted user certificate or profile. On
+> a **work-managed** phone (MDM) the profile may be reinstalled and removing it
+> can cut access to company resources.
 
 ## Verifying a certificate by hand
 
